@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Proxy-AiApp 配置器 v26.11.28</title>
+  <title>Proxy-AiApp 配置器 v26.12.23</title>
   <link rel="icon" type="image/x-icon" href="assets/favicon.ico">
   <link rel="stylesheet" href="assets/css/config-web.css">
 </head>
@@ -13,10 +13,10 @@
       <div class="title-group">
         <h1>
           Proxy-AiApp 配置器
-          <span class="badge">v26.11.28</span>
+          <span class="badge">v26.12.23</span>
           <span class="badge-online" id="localBridgeBadge">本地直写服务已连接</span>
         </h1>
-        <p id="subHeaderText">统一支持 Google Gemini 桌面版、Antigravity / Antigravity IDE、商店版 Claude、商店版 WhatsApp 与商店版 ChatGPT</p>
+        <p id="subHeaderText">统一支持 Google Gemini 桌面版、Antigravity / Antigravity IDE、商店版 Claude、商店版 WhatsApp、商店版 ChatGPT 与 Unsloth Studio</p>
       </div>
       <div class="mode-switch">
         <button type="button" class="mode-btn active" id="btnSimple" onclick="setMode('simple')">简单模式</button>
@@ -151,10 +151,34 @@
           </div>
           <input type="checkbox" id="chkChatGPT" checked onchange="onTargetCheckChange()">
         </label>
+        <label class="app-check">
+          <div class="app-check-main">
+            <img class="app-icon" src="assets/img/Unsloth.png" alt="Unsloth Studio">
+            <div>
+              <div class="app-check-title">
+                Unsloth Studio
+                <span class="install-tag" id="tagUnsloth">环境变量启动</span>
+              </div>
+              <div class="app-check-sub" id="subUnsloth">引擎更新走代理 · ModelScope 保持直连</div>
+            </div>
+          </div>
+          <input type="checkbox" id="chkUnsloth" checked onchange="onTargetCheckChange()">
+        </label>
       </div>
 
       <div class="card-desc" style="margin-bottom: 12px;">
-        提示：微软商店版 WhatsApp 与 ChatGPT 的安装目录受系统保护，无法直接投放代理文件。勾选后会为你生成对应的「（代理）」快捷方式（开始菜单 + 桌面），<strong>请用该快捷方式启动应用</strong>，它会在启动瞬间注入代理，无需开启 TUN 模式或手动切换系统代理。
+        提示：微软商店版 WhatsApp 与 ChatGPT 的安装目录受系统保护，无法直接投放代理文件；Unsloth Studio 的引擎更新器只读环境变量，不走系统代理。勾选后会为你生成对应的「（代理）」快捷方式（开始菜单 + 桌面），<strong>请用该快捷方式启动应用</strong>，无需开启 TUN 模式或手动切换系统代理。
+      </div>
+
+      <div id="unslothPathBox" style="margin-bottom: 12px;">
+        <div class="field" style="max-width: 760px;">
+          <label for="unslothExePath">Unsloth Studio 主程序路径（unsloth-studio.exe）</label>
+          <div style="display: flex; gap: 8px;">
+            <input type="text" id="unslothExePath" placeholder="自动检测；检测不到时请点击「选择路径」" oninput="onFormChange()" style="flex: 1;">
+            <button type="button" class="btn" id="btnPickUnslothPath" onclick="pickUnslothPath()">选择路径</button>
+          </div>
+          <div class="card-desc" style="margin-top: 6px;">检测不到路径时，必须点「选择路径」指定 unsloth-studio.exe 才能安装；已配置的 ModelScope 模型下载不会被代理影响。</div>
+        </div>
       </div>
 
       <div class="form-grid">
@@ -273,7 +297,7 @@
     </div>
 
     <div class="footer">
-      <a href="https://github.com/hcllmsx/proxy-aiapp" target="_blank" rel="noopener">Proxy-AiApp</a> v26.11.28 · <a href="https://space.bilibili.com/255947051" target="_blank" rel="noopener">莫莫先生</a>
+      <a href="https://github.com/hcllmsx/proxy-aiapp" target="_blank" rel="noopener">Proxy-AiApp</a> v26.12.23 · <a href="https://space.bilibili.com/255947051" target="_blank" rel="noopener">莫莫先生</a>
       <div class="update-notice" id="updateNotice" style="display:none"></div>
     </div>
   </div>

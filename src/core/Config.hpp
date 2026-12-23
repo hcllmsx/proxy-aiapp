@@ -94,6 +94,20 @@ namespace Core {
         std::string displayName;
     };
 
+    // ============= 环境变量启动型目标（Unsloth Studio 等） =============
+    // 这类目标不需要注入 version.dll：它的更新器（Python urllib / httpx）只读
+    // HTTPS_PROXY / HTTP_PROXY / NO_PROXY 环境变量，不读系统代理设置。
+    // 启动器在 CreateProcess 前注入这些变量，即可让 GitHub 引擎更新走代理，
+    // 同时用 NO_PROXY 把 ModelScope 模型下载保持直连。
+    struct EnvLauncherAppConfig {
+        bool enabled = true;
+        // unsloth-studio.exe 的绝对路径，由安装脚本探测或用户在网页端指定
+        std::string exePath;
+        // 不走代理的域名/主机列表（逗号分隔）
+        std::string noProxy = "127.0.0.1,localhost,::1,modelscope.cn,.modelscope.cn";
+        std::string displayName = "Unsloth Studio";
+    };
+
     // ============= 代理路由规则 =============
     // 用于控制哪些端口走代理、DNS 53 端口的特殊处理策略
     struct ProxyRules {
@@ -696,6 +710,7 @@ namespace Core {
         UpdateConfig updates;                  // GitHub Release 更新检查配置（默认关闭）
         LauncherAppConfig whatsapp;            // 商店版 WhatsApp 启动器配置
         LauncherAppConfig chatgpt;             // 商店版 ChatGPT 启动器配置
+        EnvLauncherAppConfig unsloth;          // 环境变量启动型目标（Unsloth Studio）
         bool childInjection = true;     // Phase 2: 是否自动注入子进程
         // 子进程注入模式：
         // - "filtered"（默认）：按 target_processes 过滤
@@ -1164,6 +1179,23 @@ namespace Core {
                 parseLauncherApp("whatsapp", whatsapp);
                 parseLauncherApp("chatgpt", chatgpt);
 
+                // 环境变量启动型目标（Unsloth Studio）
+                if (j.contains("unsloth") && j["unsloth"].is_object()) {
+                    const auto& node = j["unsloth"];
+                    unsloth.enabled = node.value("enabled", unsloth.enabled);
+                    if (node.contains("exe_path") && node["exe_path"].is_string()) {
+                        unsloth.exePath = node["exe_path"].get<std::string>();
+                        trimInPlace(unsloth.exePath);
+                    }
+                    if (node.contains("no_proxy") && node["no_proxy"].is_string()) {
+                        unsloth.noProxy = node["no_proxy"].get<std::string>();
+                        trimInPlace(unsloth.noProxy);
+                    }
+                    if (node.contains("display_name") && node["display_name"].is_string()) {
+                        unsloth.displayName = node["display_name"].get<std::string>();
+                    }
+                }
+
                 Logger::Info("配置: proxy=" + proxy.host + ":" + std::to_string(proxy.port) +
                              " type=" + proxy.type +
                              ", fake_ip=" + std::string(fakeIp.enabled ? "true" : "false") +
@@ -1179,7 +1211,9 @@ namespace Core {
                              ", whatsapp.enabled=" + std::string(whatsapp.enabled ? "true" : "false") +
                              ", whatsapp.aumid=" + whatsapp.aumid +
                              ", chatgpt.enabled=" + std::string(chatgpt.enabled ? "true" : "false") +
-                             ", chatgpt.aumid=" + chatgpt.aumid);
+                             ", chatgpt.aumid=" + chatgpt.aumid +
+                             ", unsloth.enabled=" + std::string(unsloth.enabled ? "true" : "false") +
+                             ", unsloth.no_proxy=" + unsloth.noProxy);
 
                 // CRIT-1/2/WARN-3: 仅在 Load() 成功返回前输出“有效 CIDR 统计 + 跳过数量”，避免失败时误导
                 Logger::Info("路由规则: 编译统计: 有效 IPv4 CIDR=" + std::to_string(rules.compiled_valid_cidr_v4) +

@@ -1,5 +1,5 @@
 {
-  "_version": "26.11.28",
+  "_version": "26.12.23",
   "log_level": "info",
   "proxy": {
     "host": "127.0.0.1",
@@ -59,6 +59,11 @@
       "ChatGPT.exe",
       "codex.exe"
     ]
+  },
+  "unsloth": {
+    "no_proxy": "127.0.0.1,localhost,::1,modelscope.cn,.modelscope.cn",
+    "enabled": true,
+    "exe_path": "D:\\Unsloth\\unsloth-studio.exe"
   },
   "traffic_logging": false,
   "diagnostics": {

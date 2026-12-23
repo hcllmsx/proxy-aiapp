@@ -1,4 +1,4 @@
-const APP_VERSION = "26.11.28";
+const APP_VERSION = "26.12.23";
 
 let currentFileHandle = null;
 let extraConfigState = null;
@@ -104,6 +104,10 @@ function onTargetCheckChange() {
     if (!exists) set.add(p);
   });
 
+  // Unsloth Studio 走环境变量启动，不往 target_processes 里加进程名
+  document.getElementById('unslothPathBox').style.display =
+    document.getElementById('chkUnsloth').checked ? 'block' : 'none';
+
   document.getElementById('targetProcesses').value = Array.from(set).join('\n');
   onFormChange();
 }
@@ -196,6 +200,12 @@ function buildConfigObject() {
       force_restart: base.chatgpt && base.chatgpt.force_restart !== undefined
         ? base.chatgpt.force_restart : true
     }),
+    unsloth: Object.assign({}, base.unsloth || {}, {
+      enabled: document.getElementById('chkUnsloth').checked,
+      exe_path: (document.getElementById('unslothExePath').value || '').trim(),
+      no_proxy: (base.unsloth && base.unsloth.no_proxy) ||
+        "127.0.0.1,localhost,::1,modelscope.cn,.modelscope.cn"
+    }),
     traffic_logging: Boolean(base.traffic_logging),
     diagnostics: base.diagnostics || { agent_ip_probe: false },
     ui: {
@@ -284,6 +294,12 @@ function applyConfigToForm(cfg) {
   }
   document.getElementById('targetProcesses').value = procs.join('\n');
   syncCheckboxesFromProcessList(procs);
+  if (cfg.unsloth) {
+    document.getElementById('chkUnsloth').checked = cfg.unsloth.enabled !== false;
+    document.getElementById('unslothExePath').value = cfg.unsloth.exe_path || '';
+  }
+  document.getElementById('unslothPathBox').style.display =
+    document.getElementById('chkUnsloth').checked ? 'block' : 'none';
   onFormChange();
 }
 
@@ -295,7 +311,8 @@ function updateDetectedTargetsUI(targets) {
     antigravity_ide: { tag: 'tagAntigravityIde', sub: 'subAntigravityIde' },
     claude: { tag: 'tagClaude', sub: 'subClaude' },
     whatsapp: { tag: 'tagWhatsApp', sub: 'subWhatsApp' },
-    chatgpt: { tag: 'tagChatGPT', sub: 'subChatGPT' }
+    chatgpt: { tag: 'tagChatGPT', sub: 'subChatGPT' },
+    unsloth: { tag: 'tagUnsloth', sub: 'subUnsloth' }
   };
   targets.forEach(t => {
     const ui = map[t.key];
@@ -304,10 +321,19 @@ function updateDetectedTargetsUI(targets) {
     const subEl = document.getElementById(ui.sub);
     if (t.found) {
       tagEl.textContent = t.installed
-        ? (t.kind === 'launcher' ? '已配置启动器' : '已安装代理')
+        ? (t.kind === 'launcher' || t.kind === 'env_launcher' ? '已配置启动器' : '已安装代理')
         : '已检测到软件';
       tagEl.classList.toggle('installed', Boolean(t.installed));
       subEl.textContent = t.directory;
+      if (t.key === 'unsloth' && t.exe_path) {
+        const pathInput = document.getElementById('unslothExePath');
+        if (!pathInput.value.trim()) pathInput.value = t.exe_path;
+      }
+    } else if (t.path_missing) {
+      tagEl.textContent = '请指定路径';
+      tagEl.classList.remove('installed');
+      subEl.textContent = '未自动检测到，请点击下方「选择路径」指定 unsloth-studio.exe';
+      subEl.style.color = 'var(--danger, #d93025)';
     } else {
       tagEl.textContent = '本机未检测到';
       tagEl.classList.remove('installed');
@@ -503,9 +529,36 @@ async function saveConfigFile() {
   showToast('已保存 config.json');
 }
 
+async function pickUnslothPath() {
+  const input = document.getElementById('unslothExePath');
+  if (!hasLocalBackend) {
+    showToast('请通过 install.bat 打开配置页后使用「选择路径」，或直接粘贴完整路径');
+    input.focus();
+    return;
+  }
+  try {
+    const res = await fetch('/api/pick-path', { cache: 'no-store' });
+    const data = await res.json();
+    if (data.ok && data.path) {
+      input.value = data.path;
+      onFormChange();
+      showToast('已选择: ' + data.path);
+    } else if (!data.cancelled) {
+      alert('路径选择失败：' + (data.error || '请手动粘贴完整路径'));
+    }
+  } catch (err) {
+    alert('路径选择请求失败：' + err.message);
+  }
+}
+
 async function saveAndInstall() {
   if (!hasLocalBackend) return;
   const cfg = buildConfigObject();
+  if (cfg.unsloth && cfg.unsloth.enabled && !cfg.unsloth.exe_path) {
+    alert('请先点击「选择路径」指定 Unsloth Studio 的 unsloth-studio.exe，再保存并安装。');
+    document.getElementById('unslothExePath').focus();
+    return;
+  }
   const selectedKeys = [];
   if (document.getElementById('chkGemini').checked) selectedKeys.push('gemini');
   if (document.getElementById('chkAntigravity').checked) selectedKeys.push('antigravity');
@@ -513,6 +566,7 @@ async function saveAndInstall() {
   if (document.getElementById('chkClaude').checked) selectedKeys.push('claude');
   if (document.getElementById('chkWhatsApp').checked) selectedKeys.push('whatsapp');
   if (document.getElementById('chkChatGPT').checked) selectedKeys.push('chatgpt');
+  if (document.getElementById('chkUnsloth').checked) selectedKeys.push('unsloth');
 
   try {
     const res = await fetch('/api/install', {

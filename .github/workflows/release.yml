@@ -198,7 +198,8 @@ jobs:
               "ProxyAiApp/index.html",
               "ProxyAiApp/VERSION",
               "ProxyAiApp/assets/img/WhatsApp.ico",
-              "ProxyAiApp/assets/img/ChatGPT.ico"
+              "ProxyAiApp/assets/img/ChatGPT.ico",
+              "ProxyAiApp/assets/img/Unsloth.ico"
             )
             $missing = @($required | Where-Object { $names -notcontains $_ })
             if ($missing.Count -gt 0) {

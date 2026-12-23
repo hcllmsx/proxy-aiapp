@@ -31,6 +31,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cwchar>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -343,6 +345,10 @@ struct LaunchTarget {
     std::vector<std::string> childProcesses;
     int watchSeconds = 45;
     bool forceRestart = true;
+    // 环境变量启动型目标（不注入 DLL，仅设置代理环境变量后拉起可执行文件）
+    bool envMode = false;
+    std::wstring exePath;
+    std::string noProxy;
 };
 
 std::wstring ArgValue(int argc, LPWSTR* argv, const wchar_t* name, const std::wstring& fallback) {
@@ -373,13 +379,23 @@ void ShowError(const std::string& message, bool quiet) {
 // 从配置里取出目标描述；key 不认识时返回 false
 bool BuildLaunchTarget(const std::string& key, const Core::Config& config, LaunchTarget* out,
                        std::string* reason) {
+    if (key == "unsloth") {
+        out->key = key;
+        out->displayName = config.unsloth.displayName;
+        out->envMode = true;
+        out->exePath = Utf8ToWide(config.unsloth.exePath);
+        out->noProxy = config.unsloth.noProxy;
+        out->forceRestart = config.unsloth.enabled;
+        return true;
+    }
+
     const Core::LauncherAppConfig* src = nullptr;
     if (key == "whatsapp") {
         src = &config.whatsapp;
     } else if (key == "chatgpt") {
         src = &config.chatgpt;
     } else {
-        if (reason) *reason = "未知的目标标识：" + key + "（可用：whatsapp / chatgpt）";
+        if (reason) *reason = "未知的目标标识：" + key + "（可用：whatsapp / chatgpt / unsloth）";
         return false;
     }
 
@@ -390,6 +406,89 @@ bool BuildLaunchTarget(const std::string& key, const Core::Config& config, Launc
     out->childProcesses = src->childProcesses;
     out->watchSeconds = src->watchSeconds;
     out->forceRestart = src->forceRestart;
+    return true;
+}
+
+// 构造传给目标进程的环境块：清掉旧的代理变量，注入本工具的 HTTP 代理与 NO_PROXY。
+// 用 http:// 而不是 socks5:// 是因为 Unsloth 的 Python urllib 不原生支持 SOCKS，
+// 而主流本地客户端（v2rayN mixed / Clash mixed）的端口都支持 HTTP CONNECT。
+std::wstring BuildProxyEnvBlock(const std::string& proxyHost, uint16_t proxyPort,
+                                const std::string& noProxy, std::string* proxyUrlOut) {
+    const std::wstring proxyUrl =
+        Utf8ToWide("http://" + proxyHost + ":" + std::to_string(proxyPort));
+    if (proxyUrlOut) *proxyUrlOut = WideToUtf8(proxyUrl.c_str());
+
+    const std::vector<std::wstring> overrideNames = {
+        L"HTTPS_PROXY", L"HTTP_PROXY", L"NO_PROXY",
+        L"https_proxy", L"http_proxy", L"no_proxy",
+        L"ALL_PROXY", L"all_proxy"
+    };
+    const auto isOverride = [&](const std::wstring& name) {
+        for (const auto& item : overrideNames) {
+            if (_wcsicmp(name.c_str(), item.c_str()) == 0) return true;
+        }
+        return false;
+    };
+
+    std::vector<std::wstring> entries;
+    std::string existingNoProxy;
+    const wchar_t* raw = GetEnvironmentStringsW();
+    if (raw) {
+        const wchar_t* p = raw;
+        while (*p) {
+            const wchar_t* eq = wcschr(p, L'=');
+            if (eq && eq != p) {
+                const std::wstring name(p, eq - p);
+                if (isOverride(name)) {
+                    if (_wcsicmp(name.c_str(), L"NO_PROXY") == 0 ||
+                        _wcsicmp(name.c_str(), L"no_proxy") == 0) {
+                        existingNoProxy = WideToUtf8(eq + 1);
+                    }
+                } else {
+                    entries.push_back(std::wstring(p));
+                }
+            }
+            p += wcslen(p) + 1;
+        }
+        FreeEnvironmentStringsW(const_cast<wchar_t*>(raw));
+    }
+
+    std::string merged = noProxy.empty()
+        ? "127.0.0.1,localhost,::1,modelscope.cn,.modelscope.cn"
+        : noProxy;
+    if (!existingNoProxy.empty()) {
+        merged += "," + existingNoProxy;
+    }
+    entries.push_back(L"HTTPS_PROXY=" + proxyUrl);
+    entries.push_back(L"HTTP_PROXY=" + proxyUrl);
+    entries.push_back(L"NO_PROXY=" + Utf8ToWide(merged));
+
+    std::wstring block;
+    for (const auto& e : entries) block += e + L'\0';
+    block += L'\0';
+    return block;
+}
+
+bool LaunchWithEnv(const std::wstring& exePath, const std::wstring& envBlock,
+                   const std::wstring& workingDir, DWORD* pidOut, std::string* reason) {
+    std::wstring cmdLine = L"\"" + exePath + L"\"";
+    std::vector<wchar_t> cmd(cmdLine.begin(), cmdLine.end());
+    cmd.push_back(L'\0');
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    const BOOL ok = CreateProcessW(
+        exePath.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+        CREATE_UNICODE_ENVIRONMENT, const_cast<wchar_t*>(envBlock.c_str()),
+        workingDir.empty() ? nullptr : workingDir.c_str(), &si, &pi);
+    if (!ok) {
+        if (reason) *reason = "CreateProcessW 失败, err=" + std::to_string(GetLastError());
+        return false;
+    }
+    if (pidOut) *pidOut = pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
     return true;
 }
 
@@ -450,6 +549,8 @@ int RunLauncher(int argc, LPWSTR* argv) {
                 target.childProcesses = reloaded.childProcesses;
                 target.watchSeconds = reloaded.watchSeconds;
                 target.forceRestart = reloaded.forceRestart;
+                target.exePath = reloaded.exePath;
+                target.noProxy = reloaded.noProxy;
             }
         }
     }
@@ -467,6 +568,64 @@ int RunLauncher(int argc, LPWSTR* argv) {
     if (instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         LogLine("已有启动器实例在运行，本次忽略（" + target.displayName + " 正在启动中）");
         CloseHandle(instanceMutex);
+        return 0;
+    }
+
+    // ---- 环境变量启动型目标（Unsloth Studio）：不注入 DLL，只带代理环境变量拉起 ----
+    if (target.envMode) {
+        const std::wstring cliExe = ArgValue(argc, argv, L"--exe", L"");
+        if (!cliExe.empty()) target.exePath = cliExe;
+
+        LogLine("目标: " + target.displayName + " (key=" + target.key + ", 模式=环境变量启动)");
+        if (target.exePath.empty() ||
+            GetFileAttributesW(target.exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            ShowError("未配置 " + target.displayName + " 的可执行文件路径，或文件已不存在。\n" +
+                          "请打开 Proxy-AiApp 网页配置端，点击「选择路径」指定 unsloth-studio.exe。",
+                      options.quiet);
+            if (instanceMutex) { ReleaseMutex(instanceMutex); CloseHandle(instanceMutex); }
+            return 2;
+        }
+
+        // 旧实例没有代理环境变量，必须结束它及其 Python 后端后代后再带代理重启
+        std::vector<DWORD> oldPids;
+        std::vector<ProcessEntry> snapshot = SnapshotProcesses();
+        const std::vector<DWORD> roots = FindProcessesByName(snapshot, "unsloth-studio.exe");
+        for (DWORD root : roots) {
+            oldPids.push_back(root);
+            for (DWORD desc : CollectDescendants(snapshot, root)) {
+                oldPids.push_back(desc);
+            }
+        }
+        if (!oldPids.empty()) {
+            if (target.forceRestart) {
+                LogLine("检测到 " + target.displayName + " 已在运行，先结束旧实例及其子进程再带代理重启");
+                std::string reason;
+                if (!TerminateExistingInstances(oldPids, target.displayName, &reason)) {
+                    LogLine("[警告] " + reason);
+                }
+            } else {
+                LogLine("检测到 " + target.displayName + " 已在运行，按 --no-restart 保留旧实例");
+            }
+        }
+
+        std::string proxyUrl;
+        const std::wstring envBlock = BuildProxyEnvBlock(
+            config.proxy.host, config.proxy.port, target.noProxy, &proxyUrl);
+        LogLine("代理: " + proxyUrl + ", NO_PROXY=" + target.noProxy);
+        LogLine("启动: " + WideToUtf8(target.exePath.c_str()));
+
+        DWORD launchedPid = 0;
+        std::string launchReason;
+        const size_t lastSlash = target.exePath.find_last_of(L"\\/");
+        const std::wstring workingDir =
+            (lastSlash == std::wstring::npos) ? L"" : target.exePath.substr(0, lastSlash);
+        if (!LaunchWithEnv(target.exePath, envBlock, workingDir, &launchedPid, &launchReason)) {
+            ShowError("启动 " + target.displayName + " 失败：" + launchReason, options.quiet);
+            if (instanceMutex) { ReleaseMutex(instanceMutex); CloseHandle(instanceMutex); }
+            return 3;
+        }
+        LogLine("[成功] 已带代理启动 " + target.displayName + " pid=" + std::to_string(launchedPid));
+        if (instanceMutex) { ReleaseMutex(instanceMutex); CloseHandle(instanceMutex); }
         return 0;
     }
 

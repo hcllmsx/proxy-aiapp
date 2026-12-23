@@ -27,7 +27,7 @@ Set-Location $AppRoot
 $ConfigFile = Join-Path $CoreDir "config.json"
 $WebFile    = Join-Path $AppRoot "index.html"
 $GithubRepo = "hcllmsx/proxy-aiapp"
-$CurrentVer = "26.11.28"
+$CurrentVer = "26.12.23"
 
 # ---------------------------------------------------------------------------
 # 微软商店（MSIX / UWP）应用目标
@@ -96,6 +96,27 @@ $LauncherApps = @(
         # 若这些端口被系统排除（Hyper-V / 容器 / 虚拟化会预留大批端口），
         # 登录会直接失败并报 os error 10013，与代理注入无关。
         LoginCallbackPorts = @(1455, 1457)
+    }
+)
+
+# ---------------------------------------------------------------------------
+# 环境变量启动型目标（Unsloth Studio 等）
+#
+# 与上面的商店应用不同，这类目标不需要注入 version.dll：更新器（Python
+# urllib / httpx）只读 HTTPS_PROXY / HTTP_PROXY / NO_PROXY 环境变量，
+# 不读系统代理设置。因此由 ProxyLauncher.exe 在启动瞬间注入这些变量，
+# 让 GitHub 引擎更新走本地代理，同时用 NO_PROXY 把 ModelScope 模型下载
+# 保持直连（用户已配置 ModelScope 且速度很快，不做改动）。
+# ---------------------------------------------------------------------------
+$EnvLauncherApps = @(
+    [PSCustomObject]@{
+        Key                = "unsloth"
+        Name               = "Unsloth Studio"
+        ShortcutName       = "Unsloth（代理）"
+        IconName           = "Unsloth.ico"
+        ExeName            = "unsloth-studio.exe"
+        DisplayNamePattern = "Unsloth"
+        DefaultNoProxy     = "127.0.0.1,localhost,::1,modelscope.cn,.modelscope.cn"
     }
 )
 
@@ -183,6 +204,143 @@ function Get-LauncherSlotStatus {
         LauncherApp  = $App
         PortConflict = ($conflicts.Count -gt 0)
         PortConflicts = @($conflicts | ForEach-Object { $_.Port })
+    }
+}
+
+# 探测环境变量启动型目标的可执行文件路径。
+# 优先级：网页端/配置里手动指定 > 桌面与开始菜单快捷方式 > 卸载注册表 > 常见安装位置。
+# 探测不到时返回 $null，由网页端引导用户点「选择路径」手动指定。
+function Get-EnvLauncherExePath {
+    param([PSCustomObject]$App)
+    $exeName = $App.ExeName
+
+    # 1) 用户在网页端指定的路径（最高优先级）
+    try {
+        if (Test-Path $ConfigFile) {
+            $cfg = Get-Content $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $configured = [string]$cfg.($App.Key).exe_path
+            if ($configured -and (Test-Path $configured -PathType Leaf) -and
+                ([System.IO.Path]::GetFileName($configured) -ieq $exeName)) {
+                return [System.IO.Path]::GetFullPath($configured)
+            }
+        }
+    } catch {}
+
+    # 2) 官方安装器创建的桌面 / 开始菜单快捷方式
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $lnkCandidates = @()
+        foreach ($dir in @(
+            [Environment]::GetFolderPath("Desktop"),
+            [Environment]::GetFolderPath("Programs"),
+            (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
+            (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
+        )) {
+            if (-not $dir -or -not (Test-Path $dir)) { continue }
+            $lnkCandidates += @(Get-ChildItem -Path $dir -Filter "*$($App.DisplayNamePattern)*.lnk" -File -ErrorAction SilentlyContinue)
+        }
+        foreach ($lnk in ($lnkCandidates | Select-Object -Unique)) {
+            $target = [string]$shell.CreateShortcut($lnk.FullName).TargetPath
+            if ($target -and (Test-Path $target -PathType Leaf) -and
+                ([System.IO.Path]::GetFileName($target) -ieq $exeName)) {
+                return [System.IO.Path]::GetFullPath($target)
+            }
+        }
+    } catch {}
+
+    # 3) 卸载注册表里的 DisplayIcon
+    foreach ($hive in @(
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )) {
+        try {
+            $entries = @(Get-ItemProperty $hive -ErrorAction Stop | Where-Object {
+                $_.DisplayName -match $App.DisplayNamePattern -and $_.DisplayIcon
+            })
+            foreach ($e in $entries) {
+                $icon = ([string]$e.DisplayIcon) -replace ',\d+\s*$', ''
+                $icon = $icon.Trim('"')
+                if ($icon -and (Test-Path $icon -PathType Leaf) -and
+                    ([System.IO.Path]::GetFileName($icon) -ieq $exeName)) {
+                    return [System.IO.Path]::GetFullPath($icon)
+                }
+                $dir = Split-Path -Parent $icon
+                if ($dir) {
+                    $cand = Join-Path $dir $exeName
+                    if (Test-Path $cand -PathType Leaf) { return [System.IO.Path]::GetFullPath($cand) }
+                }
+            }
+        } catch {}
+    }
+
+    # 4) 常见安装位置（含自定义安装在盘符根目录的 Unsloth 目录）
+    $candidates = @()
+    foreach ($drive in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+        $candidates += Join-Path ($drive.Root + $App.DisplayNamePattern) $exeName
+    }
+    $candidates += (Join-Path $env:LOCALAPPDATA "Programs\$($App.DisplayNamePattern)\$exeName")
+    $candidates += (Join-Path $env:USERPROFILE ".unsloth\studio\$exeName")
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles "$($App.DisplayNamePattern)\$exeName")
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $candidates += (Join-Path ${env:ProgramFiles(x86)} "$($App.DisplayNamePattern)\$exeName")
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c -PathType Leaf)) { return [System.IO.Path]::GetFullPath($c) }
+    }
+    return $null
+}
+
+function Get-EnvLauncherSlotStatus {
+    param([PSCustomObject]$App)
+    $exePath = Get-EnvLauncherExePath $App
+    $launcher = Join-Path $CoreDir $LauncherName
+    $shortcuts = @(Get-LauncherShortcutPaths $App | Where-Object { Test-Path $_ })
+    return [PSCustomObject]@{
+        Key            = $App.Key
+        Name           = $App.Name
+        ExeName        = $App.ExeName
+        ExePath        = if ($exePath) { $exePath } else { "" }
+        Kind           = "env_launcher"
+        ProcessNames   = @()
+        Found          = ($null -ne $exePath)
+        PathMissing    = ($null -eq $exePath)
+        Directory      = if ($exePath) { Split-Path -Parent $exePath } else { "" }
+        Installed      = ((Test-Path $launcher) -and ($shortcuts.Count -gt 0))
+        EnvLauncherApp = $App
+    }
+}
+
+# 回写环境变量启动型目标的配置；不碰 target_processes（这类目标不走 DLL 注入）
+function Set-EnvLauncherConfigInConfig {
+    param(
+        [PSCustomObject]$App,
+        [string]$ExePath,
+        [bool]$Enabled = $true
+    )
+    if (-not (Test-Path $ConfigFile)) { return $false }
+    try {
+        $cfg = Get-Content $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $cfg.PSObject.Properties[$App.Key]) {
+            $cfg | Add-Member -NotePropertyName $App.Key -NotePropertyValue ([PSCustomObject]@{}) -Force
+        }
+        $section = $cfg.($App.Key)
+        $section | Add-Member -NotePropertyName "enabled" -NotePropertyValue $Enabled -Force
+        if (-not [string]::IsNullOrWhiteSpace($ExePath)) {
+            $section | Add-Member -NotePropertyName "exe_path" -NotePropertyValue $ExePath -Force
+        }
+        if (-not $section.PSObject.Properties["no_proxy"]) {
+            $section | Add-Member -NotePropertyName "no_proxy" -NotePropertyValue $App.DefaultNoProxy -Force
+        }
+        $jsonOut = $cfg | ConvertTo-Json -Depth 10
+        $jsonOut = ($jsonOut -replace "`r`n", "`n") -replace "`n", "`r`n"
+        [System.IO.File]::WriteAllText($ConfigFile, $jsonOut + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        return $true
+    } catch {
+        Write-Host "  [!] 回写 config.json 失败：$($_.Exception.Message)" -ForegroundColor Yellow
+        return $false
     }
 }
 
@@ -601,6 +759,8 @@ function Convert-SlotToApiObject {
         directory = $Slot.Directory
         installed = $Slot.Installed
         aumid     = if ($Slot.PSObject.Properties.Name -contains "Aumid") { $Slot.Aumid } else { "" }
+        exe_path  = if ($Slot.PSObject.Properties.Name -contains "ExePath") { $Slot.ExePath } else { "" }
+        path_missing = if ($Slot.PSObject.Properties.Name -contains "PathMissing") { [bool]$Slot.PathMissing } else { $false }
         # 登录回调端口被系统排除 → 登录必失败（os error 10013），与代理无关
         port_conflict  = $portConflict
         port_conflicts = $portConflicts
@@ -672,7 +832,8 @@ function Get-AppSlotStatus {
             Directory    = if ($agIdeDir) { $agIdeDir } else { "" }
             Installed    = if ($agIdeDir) { Test-Path (Join-Path $agIdeDir "version.dll") } else { $false }
         }
-    ) + (Get-MsixSlotStatus) + @($LauncherApps | ForEach-Object { Get-LauncherSlotStatus $_ })
+    ) + (Get-MsixSlotStatus) + @($LauncherApps | ForEach-Object { Get-LauncherSlotStatus $_ }) +
+        @($EnvLauncherApps | ForEach-Object { Get-EnvLauncherSlotStatus $_ })
 }
 
 # 商店包槽位：目录随版本变化，只按包名动态定位，再判断是否已投放
@@ -700,6 +861,9 @@ function Install-ProxyToSlot {
     param([PSCustomObject]$Slot)
     if ($Slot.Kind -eq "launcher") {
         return Install-LauncherProxy $Slot
+    }
+    if ($Slot.Kind -eq "env_launcher") {
+        return Install-EnvLauncherProxy $Slot
     }
     if (-not $Slot.Found -or [string]::IsNullOrWhiteSpace($Slot.Directory)) {
         Write-Host "  [!] 本机未检测到 $($Slot.Name) 安装路径，已跳过。" -ForegroundColor Yellow
@@ -763,6 +927,46 @@ function Install-ProxyToSlot {
 # 本工具投放过的文件清单；卸载只按此清理，绝不删除应用自身文件。
 $ProxyPayloadFiles = @("version.dll", "dbghelp.dll", "antigravity_proxy.dll", "config.json", "index.html", "config-web.html")
 
+# 确保 core\ProxyLauncher.exe 可用：发布包自带；开发态从构建目录补一份。
+# 两个启动器分支（注入型 / 环境变量型）共用这一份检查。
+function Ensure-LauncherExecutable {
+    $launcher = Join-Path $CoreDir $LauncherName
+    $built = Join-Path $AppRoot "_temp\build-x64\Release\$LauncherName"
+
+    # 开发态编译后，构建产物比 core\ 里的启动器新时同步过去，避免快捷方式
+    # 指向旧版 ProxyLauncher.exe（旧版不认识 --target unsloth）。
+    # 发布包里没有 _temp 目录，这一段不会触发。
+    if (Test-Path $built) {
+        $needCopy = -not (Test-Path $launcher)
+        if (-not $needCopy) {
+            try {
+                $needCopy = (Get-Item $built).LastWriteTimeUtc -gt (Get-Item $launcher).LastWriteTimeUtc
+            } catch {}
+        }
+        if ($needCopy) {
+            try {
+                Copy-Item $built $launcher -Force -ErrorAction Stop
+                return $launcher
+            } catch {
+                Write-Host "  [!] 同步启动器失败（可能被占用）：$($_.Exception.Message)" -ForegroundColor Red
+                if (-not (Test-Path $launcher)) { return $null }
+            }
+        }
+    }
+    if (Test-Path $launcher) { return $launcher }
+    # 包根有 index.html + assets，说明这是一份解压完整的发布包目录，
+    # core\ 里却少了启动器 —— 多半是之前执行「全部卸载」时把包内文件删掉了。
+    # 这种情况下在当前目录重装补不回来，必须重新解压一份完整的发布包。
+    $isUnpackedPackage = (Test-Path (Join-Path $AppRoot "index.html")) -and (Test-Path (Join-Path $AppRoot "assets"))
+    if ($isUnpackedPackage) {
+        Write-Host "  [!] 缺少 $LauncherName：当前目录里的发布包已不完整（多半是之前执行「全部卸载」时误删了包内文件）。" -ForegroundColor Red
+        Write-Host "      请重新解压一份完整的发布包后再安装，在当前目录直接重装无法恢复。" -ForegroundColor Yellow
+    } else {
+        Write-Host "  [!] 未找到启动器 $LauncherName，发布包可能不完整，请重新下载最新发布版。" -ForegroundColor Red
+    }
+    return $null
+}
+
 # ---------------------------------------------------------------------------
 # 启动器型目标（WhatsApp / ChatGPT 等）：包目录写不进去，改为部署
 # ProxyLauncher.exe + 快捷方式 + 回写 AUMID，由启动器在运行时注入。
@@ -779,31 +983,8 @@ function Install-LauncherProxy {
         return $false
     }
 
-    $launcher = Join-Path $CoreDir $LauncherName
-    if (-not (Test-Path $launcher)) {
-        # 发布包里自带；开发态从构建目录补一份
-        $built = Join-Path $AppRoot "_temp\build-x64\Release\$LauncherName"
-        if (Test-Path $built) {
-            try {
-                Copy-Item $built $launcher -Force -ErrorAction Stop
-            } catch {
-                Write-Host "  [!] 复制启动器失败：$($_.Exception.Message)" -ForegroundColor Red
-                return $false
-            }
-        } else {
-            # 包根有 index.html + assets，说明这是一份解压完整的发布包目录，
-            # core\ 里却少了启动器 —— 多半是之前执行「全部卸载」时把包内文件删掉了。
-            # 这种情况下在当前目录重装补不回来，必须重新解压一份完整的发布包。
-            $isUnpackedPackage = (Test-Path (Join-Path $AppRoot "index.html")) -and (Test-Path (Join-Path $AppRoot "assets"))
-            if ($isUnpackedPackage) {
-                Write-Host "  [!] 缺少 $LauncherName：当前目录里的发布包已不完整（多半是之前执行「全部卸载」时误删了包内文件）。" -ForegroundColor Red
-                Write-Host "      请重新解压一份完整的发布包后再安装，在当前目录直接重装无法恢复。" -ForegroundColor Yellow
-            } else {
-                Write-Host "  [!] 未找到启动器 $LauncherName，发布包可能不完整，请重新下载最新发布版。" -ForegroundColor Red
-            }
-            return $false
-        }
-    }
+    $launcher = Ensure-LauncherExecutable
+    if (-not $launcher) { return $false }
 
     # 投放前先关掉目标应用：注入的 version.dll 会被进程占用，
     # 不先结束进程就复制，文件占用会导致覆盖失败。
@@ -860,6 +1041,43 @@ function Install-LauncherProxy {
     return $true
 }
 
+# ---------------------------------------------------------------------------
+# 环境变量启动型目标（Unsloth Studio）：不投放 version.dll，不结束进程，
+# 只写 config.json 的 exe_path + 创建指向 ProxyLauncher.exe 的快捷方式。
+# ---------------------------------------------------------------------------
+function Install-EnvLauncherProxy {
+    param([PSCustomObject]$Slot)
+    $App = $Slot.EnvLauncherApp
+    if (-not $App) {
+        Write-Host "  [!] 启动器目标缺少描述信息，已跳过。" -ForegroundColor Yellow
+        return $false
+    }
+    if (-not $Slot.Found -or [string]::IsNullOrWhiteSpace($Slot.ExePath)) {
+        Write-Host "  [!] 未检测到 $($App.Name) 的安装路径，请打开网页配置端点击「选择路径」指定 $($App.ExeName)。" -ForegroundColor Yellow
+        return $false
+    }
+
+    $launcher = Ensure-LauncherExecutable
+    if (-not $launcher) { return $false }
+
+    if (-not (Set-EnvLauncherConfigInConfig -App $App -ExePath $Slot.ExePath -Enabled $true)) {
+        Write-Host "  [!] 写入 config.json 失败，已中止安装。" -ForegroundColor Red
+        return $false
+    }
+
+    $iconPath = Install-LauncherIcon $App
+    $shortcutCount = New-LauncherShortcut -App $App -LauncherPath $launcher -IconPath $iconPath
+    if ($shortcutCount -le 0) {
+        Write-Host "  [!] 快捷方式创建失败，可手动运行 $launcher --target $($App.Key) 启动。" -ForegroundColor Yellow
+        return $false
+    }
+
+    Write-Host "  [OK] 已为 $($App.Name) 配置环境变量启动器：$launcher" -ForegroundColor Green
+    Write-Host "      已创建快捷方式「$($App.ShortcutName)」（开始菜单 + 桌面），请用该快捷方式启动 $($App.Name)。" -ForegroundColor DarkGray
+    Write-Host "      GitHub 引擎更新自动走代理；ModelScope 模型下载保持直连。" -ForegroundColor DarkGray
+    return $true
+}
+
 function Remove-ProxyFiles {
     param([string]$Directory)
     foreach ($f in $ProxyPayloadFiles) {
@@ -901,6 +1119,23 @@ function Remove-GeminiStaleProxy {
 
 function Uninstall-ProxyFromSlot {
     param([PSCustomObject]$Slot)
+    if ($Slot.Kind -eq "env_launcher") {
+        # 环境变量启动型目标：不注入 DLL，卸载只删快捷方式与图标副本，
+        # 保留 config.json 里的 exe_path 方便同目录重装（仅关掉 enabled）。
+        $App = $Slot.EnvLauncherApp
+        $removed = Remove-LauncherShortcut $App
+        $icon = Join-Path $CoreDir $App.IconName
+        $iconSrc = Join-Path $AppRoot "assets\img\$($App.IconName)"
+        if ((Test-Path $icon) -and (Test-Path $iconSrc)) {
+            try { Remove-Item $icon -Force -ErrorAction Stop } catch {}
+        }
+        $cfgOk = Set-EnvLauncherConfigInConfig -App $App -Enabled $false
+        Write-Host "  [OK] 已移除 $($App.Name) 的启动器代理与快捷方式（清理 $removed 个快捷方式）。" -ForegroundColor Green
+        if (-not $cfgOk) {
+            Write-Host "  [!] config.json 中的 $($App.Name) 配置未能清除，可在配置网页里手动关闭。" -ForegroundColor Yellow
+        }
+        return
+    }
     if ($Slot.Kind -eq "launcher") {
         # 启动器型目标：注入的 DLL 已被目标进程加载，文件被占用期间删不干净，
         # 且 Hook 仍留在进程里继续生效（看着像卸载了其实还在走代理）。
@@ -1080,7 +1315,7 @@ function Get-SlotStatusLabel {
     if (-not $Slot.Found) { return "[未检测到]" }
     if (-not $Slot.Installed) { return "[未安装]" }
     if ($Slot.Kind -eq "msix") { return "[已注入]" }
-    if ($Slot.Kind -eq "launcher") { return "[已配置启动器]" }
+    if ($Slot.Kind -eq "launcher" -or $Slot.Kind -eq "env_launcher") { return "[已配置启动器]" }
     return "[已安装]"
 }
 
@@ -1449,6 +1684,24 @@ function Start-LocalConfigServer {
                         config  = $cfgObj
                         targets = $slots
                     } | ConvertTo-Json -Depth 10
+                    $respBytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+                } elseif ($method -eq "GET" -and $path -eq "/api/pick-path") {
+                    # 网页端 <input type="file"> 拿不到完整绝对路径，交由本地服务弹原生文件选择框
+                    try {
+                        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+                        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+                        $dlg.Title = "选择 Unsloth Studio 主程序 (unsloth-studio.exe)"
+                        $dlg.Filter = "Unsloth Studio (unsloth-studio.exe)|unsloth-studio.exe|所有可执行文件 (*.exe)|*.exe"
+                        $dlg.CheckFileExists = $true
+                        $dlg.Multiselect = $false
+                        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                            $payload = @{ ok = $true; path = $dlg.FileName } | ConvertTo-Json
+                        } else {
+                            $payload = @{ ok = $false; cancelled = $true } | ConvertTo-Json
+                        }
+                    } catch {
+                        $payload = @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json
+                    }
                     $respBytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
                 } elseif ($method -eq "POST" -and $path -eq "/api/save") {
                     try {
